@@ -1,18 +1,21 @@
 """provide upload cloud drive"""
 import asyncio
-import functools
 import importlib
 import inspect
 import os
 import re
 from asyncio import subprocess
-from subprocess import Popen
 from typing import Callable
 from zipfile import ZipFile
 
 from loguru import logger
 
 from utils import platform
+
+RCLONE_STALL_TIMEOUT = 15 * 60
+RCLONE_PROGRESS = re.compile(
+    r"^Transferred:\s+(.+?) / (.+?),\s+(\d+)%,\s+(.*?), ETA (.+)$"
+)
 
 
 # pylint: disable = R0902
@@ -57,17 +60,6 @@ class CloudDrive:
             drive_config.aligo = Aligo()
 
     @staticmethod
-    def rclone_mkdir(drive_config: CloudDriveConfig, remote_dir: str):
-        """mkdir in remote"""
-        with Popen(
-            f'"{drive_config.rclone_path}" mkdir "{remote_dir}/"',
-            shell=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        ):
-            pass
-
-    @staticmethod
     def aligo_mkdir(drive_config: CloudDriveConfig, remote_dir: str):
         """mkdir in remote by aligo"""
         if drive_config.aligo and not drive_config.aligo.get_folder_by_path(remote_dir):
@@ -97,7 +89,7 @@ class CloudDrive:
         progress_args: tuple = (),
     ) -> bool:
         """Use Rclone upload file"""
-        upload_status: bool = False
+        proc = None
         try:
             remote_dir = (
                 drive_config.remote_dir
@@ -106,64 +98,91 @@ class CloudDrive:
                 + "/"
             ).replace("\\", "/")
 
-            if not drive_config.dir_cache.get(remote_dir):
-                CloudDrive.rclone_mkdir(drive_config, remote_dir)
-                drive_config.dir_cache[remote_dir] = True
-
-            zip_file_path: str = ""
+            loop = asyncio.get_running_loop()
+            zip_file_path = ""
             file_path = local_file_path
             if drive_config.before_upload_file_zip:
-                zip_file_path = CloudDrive.zip_file(local_file_path)
+                zip_file_path = await loop.run_in_executor(
+                    None, CloudDrive.zip_file, local_file_path
+                )
                 file_path = zip_file_path
-            else:
-                file_path = local_file_path
 
-            cmd = (
-                f'"{drive_config.rclone_path}" copy "{file_path}" '
-                f'"{remote_dir}/" --create-empty-src-dirs --ignore-existing --progress'
+            proc = await asyncio.create_subprocess_exec(
+                drive_config.rclone_path,
+                "copy",
+                "--ignore-existing",
+                "--error-on-no-transfer",
+                "--stats",
+                "5s",
+                "--stats-log-level",
+                "NOTICE",
+                "--",
+                file_path,
+                remote_dir,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
             )
-            proc = await asyncio.create_subprocess_shell(
-                cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
-            )
-            if proc.stdout:
-                async for output in proc.stdout:
-                    s = output.decode(errors="replace")
-                    print(s)
-                    if "Transferred" in s and "100%" in s and "1 / 1" in s:
-                        logger.info(f"upload file {local_file_path} success")
-                        drive_config.total_upload_success_file_count += 1
-                        if drive_config.after_upload_file_delete:
-                            os.remove(local_file_path)
-                        if drive_config.before_upload_file_zip:
-                            os.remove(zip_file_path)
-                        upload_status = True
-                    else:
-                        pattern = (
-                            r"Transferred: (.*?) / (.*?), (.*?)%, (.*?/s)?, ETA (.*?)$"
-                        )
-                        transferred_match = re.search(pattern, s)
+            deadline = loop.time() + RCLONE_STALL_TIMEOUT
+            last_transferred = "0 B"
+            if proc.stdout is not None:
+                while True:
+                    output = await asyncio.wait_for(
+                        proc.stdout.readline(), timeout=deadline - loop.time()
+                    )
+                    if not output:
+                        break
 
-                        if transferred_match:
-                            if progress_callback:
-                                func = functools.partial(
-                                    progress_callback,
-                                    transferred_match.group(1),
-                                    transferred_match.group(2),
-                                    transferred_match.group(3),
-                                    transferred_match.group(4),
-                                    transferred_match.group(5),
-                                    *progress_args,
+                    line = output.decode(errors="replace").rstrip()
+                    print(line)
+                    progress = RCLONE_PROGRESS.match(line)
+                    if progress:
+                        transferred = progress.group(1)
+                        if transferred != last_transferred:
+                            last_transferred = transferred
+                            deadline = loop.time() + RCLONE_STALL_TIMEOUT
+                        if progress_callback:
+                            result = progress_callback(
+                                *progress.groups(), *progress_args
+                            )
+                            if inspect.isawaitable(result):
+                                await asyncio.wait_for(
+                                    result, timeout=deadline - loop.time()
                                 )
 
-                            if inspect.iscoroutinefunction(progress_callback):
-                                await func()
+            exit_code = await asyncio.wait_for(
+                proc.wait(), timeout=deadline - loop.time()
+            )
+            if exit_code == 9:
+                logger.info(f"rclone skipped existing file {local_file_path}")
+                return False
+            if exit_code != 0:
+                logger.error(
+                    f"rclone upload failed for {local_file_path} (exit {exit_code})"
+                )
+                return False
 
-            await proc.wait()
+            if drive_config.after_upload_file_delete:
+                os.remove(local_file_path)
+            if zip_file_path:
+                os.remove(zip_file_path)
+            drive_config.total_upload_success_file_count += 1
+            logger.info(f"upload file {local_file_path} success")
+            return True
+        except asyncio.TimeoutError:
+            logger.error(
+                f"rclone upload stalled for {RCLONE_STALL_TIMEOUT}s: {local_file_path}"
+            )
+            return False
         except Exception as e:
             logger.error(f"{e.__class__} {e}")
             return False
-
-        return upload_status
+        finally:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.communicate()
 
     @staticmethod
     def aligo_upload_file(
