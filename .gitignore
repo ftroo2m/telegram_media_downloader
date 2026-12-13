@@ -5,6 +5,7 @@
 *.db
 *.env
 .DS_Store
+/rclone/rclone.exe
 .cache/
 .mypy_cache/
 .coverage
