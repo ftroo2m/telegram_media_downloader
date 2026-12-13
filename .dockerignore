@@ -3,6 +3,7 @@
 .venv
 .vscode
 .claude
+rclone/rclone.exe
 __pycache__
 *.pyc
 *.pyo
